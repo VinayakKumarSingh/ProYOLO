@@ -174,7 +174,7 @@ class ProYOLOPipeline:
         # 2. Initialize Models
         self.detector = create_detector(model_path)
         self.tracker = ByteTracker(track_thresh=0.40, low_thresh=0.12, match_thresh=0.7)
-        self.feature_extractor = DualFeatureExtractor()
+        self.feature_extractor = DualFeatureExtractor(clipper=getattr(self.detector, "clipper", None))
         self.classifier = AttackClassifier(model_path=classifier_path, threshold=threshold)
 
         # 3. Alert Dispatcher
@@ -231,16 +231,28 @@ class ProYOLOPipeline:
         display_frame = frame.copy() if not self.headless else frame
 
         for track in active_tracks:
-            feat_packet = self.feature_extractor.extract_single(frame, track)
-            prediction: AttackPrediction = self.classifier.predict(feat_packet)
+            delta_p_obj = float(getattr(track, "smoothed_delta_p_obj", getattr(track, "delta_p_obj", 0.0)))
+            patch_roi = getattr(track, "patch_roi", None)
+            patch_conf = float(getattr(track, "patch_conf", 0.0))
+            feat_packet = self.feature_extractor.extract_single(
+                frame, track, clipper=getattr(self.detector, "clipper", None)
+            )
+            prediction: AttackPrediction = self.classifier.predict(
+                feat_packet,
+                class_name=track.class_name,
+                person_bbox=track.latest_bbox,
+                frame_shape=frame.shape[:2],
+                delta_p_obj=delta_p_obj,
+                patch_roi=patch_roi,
+                patch_conf=patch_conf,
+            )
 
             is_threat = prediction.is_attack
-            confirmed_alert = track.record_attack_prediction(is_threat)
+            confirmed_alert = track.record_attack_prediction(is_threat, frame_shape=frame.shape[:2])
             prob = float(prediction.attack_probability)
             conf = float(track.latest_confidence)
             bbox = [float(v) for v in track.latest_bbox]
             recovered_by_inpainting = bool(getattr(track, "recovered_by_inpainting", False))
-            delta_p_obj = float(getattr(track, "delta_p_obj", 0.0))
 
             item = {
                 "track_id": track.track_id,

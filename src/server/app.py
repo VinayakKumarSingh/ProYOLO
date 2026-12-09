@@ -13,6 +13,7 @@ Provides:
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import os
 import time
@@ -20,6 +21,8 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Union
 
+import cv2
+import numpy as np
 from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, UploadFile, WebSocket, WebSocketDisconnect, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
@@ -35,6 +38,7 @@ from src.server.database import (
     init_db,
     save_alert,
 )
+from src.detection.tracker import ByteTracker
 from src.server.stream_engine import StreamEngine
 
 # ---------------------------------------------------------------------------
@@ -567,6 +571,259 @@ async def upload_video_file(
     }
 
 
+def _encode_jpeg_b64(frame: np.ndarray, quality: int = 85) -> Optional[str]:
+    """Encode a BGR OpenCV frame as a base64 JPEG data URL."""
+    ok, encoded = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, quality])
+    if not ok:
+        return None
+    return "data:image/jpeg;base64," + base64.b64encode(encoded.tobytes()).decode("utf-8")
+
+
+@app.post(
+    "/api/v1/inspect-image",
+    summary="Inspect single static image for physical adversarial patches",
+    description="Accepts a JPG/PNG/WEBP image, runs Dual-Model + Two-Pass Recovery without K=4/5 frame delay, and returns annotated image + detections.",
+)
+async def inspect_static_image(
+    file: UploadFile = File(...),
+) -> Dict[str, Any]:
+    """Run single-frame inspection on an uploaded static image."""
+    filename = file.filename or "uploaded_image.jpg"
+    ext = Path(filename).suffix.lower()
+    allowed_extensions = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
+
+    if ext not in allowed_extensions:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported image format: '{ext}'. Allowed formats: {sorted(allowed_extensions)}",
+        )
+
+    content = await file.read()
+    if len(content) == 0:
+        raise HTTPException(status_code=400, detail="Uploaded image file is empty.")
+
+    arr = np.frombuffer(content, dtype=np.uint8)
+    frame = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+    if frame is None or frame.size == 0:
+        raise HTTPException(status_code=400, detail="Could not decode uploaded image file.")
+
+    annotated_frame, detections = stream_engine.inspect_image(frame)
+    annotated_b64 = _encode_jpeg_b64(annotated_frame, quality=90)
+
+    attacks_detected = sum(1 for d in detections if d.get("confirmed_attack_alert") or d.get("is_attack"))
+    return {
+        "status": "success",
+        "filename": filename,
+        "width": int(frame.shape[1]),
+        "height": int(frame.shape[0]),
+        "attacks_detected": attacks_detected,
+        "detections": detections,
+        "annotated_image_b64": annotated_b64,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Vanilla YOLOv8n vs. ProYOLO Side-by-Side Comparison Endpoints
+# ---------------------------------------------------------------------------
+
+DEMO_VIDEO_PATH = Path(__file__).resolve().parent.parent.parent / "demo_samples" / "proyolo_attack_demo.mp4"
+
+COMPARE_PRESETS: Dict[str, Dict[str, Any]] = {
+    "single_attacker": {
+        "frame_idx": 210,
+        "title": "Single Person Vanished (Frame 210)",
+        "description": "Vanilla YOLOv8n detects 0 persons; ProYOLO recovers target and intercepts the adversarial patch.",
+    },
+    "bystander_contrast": {
+        "frame_idx": 120,
+        "title": "Bystander vs. Attacker (Frame 120)",
+        "description": "Vanilla YOLOv8n sees only the unpatched bystander; ProYOLO flags the attacker while keeping bystander clean.",
+    },
+    "clean_baseline": {
+        "frame_idx": 30,
+        "title": "Clean Baseline (Frame 30)",
+        "description": "Both models detect 2 clean persons with 0 ProYOLO false positives.",
+    },
+}
+
+_compare_video_state: Dict[str, str] = {
+    "path": str(DEMO_VIDEO_PATH),
+    "label": DEMO_VIDEO_PATH.name,
+}
+
+
+def _read_preset_frame(preset_key: str) -> np.ndarray:
+    """Extract a specific comparison keyframe from the demo attack video."""
+    meta = COMPARE_PRESETS[preset_key]
+    if not DEMO_VIDEO_PATH.exists():
+        raise HTTPException(status_code=404, detail=f"Demo video not found: {DEMO_VIDEO_PATH.name}")
+    cap = cv2.VideoCapture(str(DEMO_VIDEO_PATH))
+    if not cap.isOpened():
+        raise HTTPException(status_code=500, detail="Could not open demo comparison video.")
+    try:
+        cap.set(cv2.CAP_PROP_POS_FRAMES, meta["frame_idx"])
+        ok, frame = cap.read()
+    finally:
+        cap.release()
+    if not ok or frame is None or frame.size == 0:
+        raise HTTPException(status_code=500, detail=f"Failed to read frame {meta['frame_idx']} from demo video.")
+    return frame
+
+
+@app.post(
+    "/api/v1/compare-image",
+    summary="Compare Vanilla YOLOv8n vs ProYOLO on a static image or preset frame",
+)
+async def compare_image_endpoint(
+    preset: Optional[str] = Query(default=None, description="Optional preset key (single_attacker, bystander_contrast, clean_baseline)"),
+    file: Optional[UploadFile] = File(default=None),
+) -> Dict[str, Any]:
+    """Evaluate Vanilla YOLOv8n and ProYOLO side-by-side on the exact same frame."""
+    if preset:
+        if preset not in COMPARE_PRESETS:
+            raise HTTPException(status_code=400, detail=f"Unknown preset '{preset}'. Valid keys: {sorted(COMPARE_PRESETS)}")
+        frame = _read_preset_frame(preset)
+        label = COMPARE_PRESETS[preset]["title"]
+        description = COMPARE_PRESETS[preset]["description"]
+    elif file is not None:
+        filename = file.filename or "compare_image.jpg"
+        ext = Path(filename).suffix.lower()
+        if ext not in {".jpg", ".jpeg", ".png", ".webp", ".bmp"}:
+            raise HTTPException(status_code=400, detail=f"Unsupported image format: '{ext}'.")
+        content = await file.read()
+        if not content:
+            raise HTTPException(status_code=400, detail="Uploaded image file is empty.")
+        frame = cv2.imdecode(np.frombuffer(content, dtype=np.uint8), cv2.IMREAD_COLOR)
+        if frame is None or frame.size == 0:
+            raise HTTPException(status_code=400, detail="Could not decode uploaded image file.")
+        label = filename
+        description = "Uploaded image evaluated side-by-side against Vanilla YOLOv8n and ProYOLO."
+    else:
+        raise HTTPException(status_code=400, detail="Provide either a 'preset' query parameter or an uploaded image 'file'.")
+
+    res = await asyncio.to_thread(stream_engine.compare_frame, frame, None)
+    return {
+        "status": "success",
+        "label": label,
+        "description": description,
+        "width": int(frame.shape[1]),
+        "height": int(frame.shape[0]),
+        "vanilla_image_b64": _encode_jpeg_b64(res["vanilla_frame"], quality=90),
+        "proyolo_image_b64": _encode_jpeg_b64(res["proyolo_frame"], quality=90),
+        "vanilla": res["vanilla"],
+        "proyolo": res["proyolo"],
+    }
+
+
+@app.post(
+    "/api/v1/compare-video/source",
+    summary="Select or upload video for synchronized Vanilla vs ProYOLO comparison",
+)
+async def set_compare_video_source(
+    mode: Optional[str] = Query(default=None, description="Pass 'demo' to select the built-in ProYOLO attack demo video"),
+    file: Optional[UploadFile] = File(default=None),
+) -> Dict[str, Any]:
+    """Set active comparison video to the built-in demo MP4 or an uploaded video file."""
+    if mode == "demo" or file is None:
+        if not DEMO_VIDEO_PATH.exists():
+            raise HTTPException(status_code=404, detail=f"Demo video not found at {DEMO_VIDEO_PATH}")
+        target_path = DEMO_VIDEO_PATH
+        label = DEMO_VIDEO_PATH.name
+    else:
+        filename = file.filename or "compare_video.mp4"
+        ext = Path(filename).suffix.lower()
+        if ext not in {".mp4", ".avi", ".mov", ".mkv"}:
+            raise HTTPException(status_code=400, detail=f"Unsupported video format: '{ext}'.")
+        content = await file.read()
+        if not content:
+            raise HTTPException(status_code=400, detail="Uploaded video file is empty.")
+        uploads_dir = Path(__file__).resolve().parent.parent.parent / "uploads"
+        uploads_dir.mkdir(parents=True, exist_ok=True)
+        target_path = uploads_dir / f"compare_{Path(filename).name}"
+        with open(target_path, "wb") as f:
+            f.write(content)
+        label = Path(filename).name
+
+    cap = cv2.VideoCapture(str(target_path))
+    if not cap.isOpened():
+        raise HTTPException(status_code=400, detail="Could not open comparison video stream.")
+    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+    fps = float(cap.get(cv2.CAP_PROP_FPS) or 25.0)
+    cap.release()
+
+    _compare_video_state["path"] = str(target_path)
+    _compare_video_state["label"] = label
+    return {
+        "status": "success",
+        "source_label": label,
+        "total_frames": total_frames,
+        "fps": round(fps, 2),
+    }
+
+
+@app.get(
+    "/api/v1/compare-video/events",
+    summary="Synchronized SSE stream comparing Vanilla YOLOv8n vs ProYOLO frame-by-frame",
+)
+async def stream_compare_video(request: Request, loop: bool = Query(default=True)):
+    """Yield synchronized Server-Sent Events containing paired Vanilla & ProYOLO frames."""
+    video_path = _compare_video_state.get("path", str(DEMO_VIDEO_PATH))
+    source_label = _compare_video_state.get("label", DEMO_VIDEO_PATH.name)
+
+    async def event_generator():
+        cap = cv2.VideoCapture(video_path)
+        if not cap.isOpened():
+            yield f"data: {json.dumps({'error': 'Could not open comparison video.'})}\n\n"
+            return
+
+        total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+        compare_tracker = ByteTracker(track_thresh=0.40, low_thresh=0.15, match_thresh=0.7)
+        frame_idx = 0
+
+        try:
+            while True:
+                if await request.is_disconnected():
+                    break
+
+                ok, frame = cap.read()
+                if not ok or frame is None or frame.size == 0:
+                    if loop and total_frames > 0:
+                        cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                        compare_tracker = ByteTracker(track_thresh=0.40, low_thresh=0.15, match_thresh=0.7)
+                        frame_idx = 0
+                        ok, frame = cap.read()
+                        if not ok or frame is None or frame.size == 0:
+                            break
+                    else:
+                        yield f"data: {json.dumps({'event': 'complete'})}\n\n"
+                        break
+
+                if frame.shape[1] > 800:
+                    scale = 800.0 / frame.shape[1]
+                    frame = cv2.resize(frame, (0, 0), fx=scale, fy=scale, interpolation=cv2.INTER_LINEAR)
+
+                res = await asyncio.to_thread(stream_engine.compare_frame, frame, compare_tracker)
+                payload = {
+                    "event": "frame",
+                    "source_label": source_label,
+                    "frame_idx": frame_idx,
+                    "total_frames": total_frames,
+                    "vanilla_b64": _encode_jpeg_b64(res["vanilla_frame"], quality=80),
+                    "proyolo_b64": _encode_jpeg_b64(res["proyolo_frame"], quality=80),
+                    "vanilla": res["vanilla"],
+                    "proyolo": res["proyolo"],
+                }
+                yield f"data: {json.dumps(payload)}\n\n"
+                frame_idx += 1
+                await asyncio.sleep(0.01)
+        except (asyncio.CancelledError, GeneratorExit):
+            pass
+        finally:
+            cap.release()
+
+    return StreamingResponse(event_generator(), media_type="text/event-stream")
+
+
 @app.post(
     "/api/v1/stream-source",
     summary="Set active video stream source",
@@ -642,7 +899,7 @@ async def serve_index():
     """Serve the single-page monitoring dashboard."""
     index_file = STATIC_DIR / "index.html"
     if index_file.exists():
-        return FileResponse(index_file)
+        return FileResponse(index_file, headers={"Cache-Control": "no-store"})
     return JSONResponse(
         {"message": "ProYOLO Telemetry API is active. Dashboard static/index.html not yet built."},
         status_code=200,

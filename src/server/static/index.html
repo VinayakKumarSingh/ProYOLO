@@ -523,6 +523,172 @@
       object-fit: contain;
     }
 
+    /* Side-by-Side Model Comparison Lab */
+    .comparison-section {
+      padding: 4px 24px 24px;
+      max-width: 1720px;
+      margin: 0 auto;
+      width: 100%;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .comparison-bar {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 12px 16px;
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+    }
+
+    .comparison-heading {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    .comparison-heading h2 {
+      font-size: 0.95rem;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+    }
+
+    .comparison-sub {
+      font-family: var(--font-mono);
+      font-size: 0.7rem;
+      color: var(--text-muted);
+    }
+
+    .comparison-controls {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .compare-status-strip {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      padding: 0 4px;
+      font-family: var(--font-mono);
+      font-size: 0.72rem;
+      color: var(--text-sub);
+    }
+
+    .compare-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 16px;
+    }
+
+    @media (max-width: 960px) {
+      .compare-grid {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    .compare-card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+    }
+
+    .compare-card.compare-vanilla {
+      border-top: 2px solid #f59e0b;
+    }
+
+    .compare-card.compare-proyolo {
+      border-top: 2px solid var(--accent-emerald);
+    }
+
+    .compare-card-header {
+      padding: 10px 14px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      border-bottom: 1px solid var(--border);
+      background: rgba(0, 0, 0, 0.22);
+    }
+
+    .compare-card-title {
+      font-size: 0.82rem;
+      font-weight: 600;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .compare-badge {
+      font-family: var(--font-mono);
+      font-size: 0.66rem;
+      font-weight: 600;
+      padding: 3px 8px;
+      border-radius: 4px;
+      text-transform: uppercase;
+      background: rgba(148, 163, 184, 0.12);
+      border: 1px solid rgba(148, 163, 184, 0.25);
+      color: var(--text-sub);
+    }
+
+    .compare-badge.missed {
+      background: rgba(239, 68, 68, 0.14);
+      border-color: rgba(239, 68, 68, 0.35);
+      color: #fca5a5;
+    }
+
+    .compare-badge.ok {
+      background: rgba(16, 185, 129, 0.14);
+      border-color: rgba(16, 185, 129, 0.35);
+      color: #6ee7b7;
+    }
+
+    .compare-badge.attack {
+      background: rgba(239, 68, 68, 0.18);
+      border-color: rgba(239, 68, 68, 0.45);
+      color: #fca5a5;
+    }
+
+    .compare-viewport {
+      background: #000;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      min-height: 320px;
+      max-height: 440px;
+      overflow: hidden;
+    }
+
+    .compare-viewport img {
+      width: 100%;
+      height: 100%;
+      max-height: 440px;
+      object-fit: contain;
+      display: block;
+    }
+
+    .compare-metrics {
+      padding: 10px 14px;
+      border-top: 1px solid var(--border);
+      background: rgba(13, 16, 24, 0.7);
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      gap: 12px;
+      font-family: var(--font-mono);
+      font-size: 0.72rem;
+    }
+
     /* Minimal Footer */
     footer {
       background: #080a0e;
@@ -552,6 +718,10 @@
     </div>
 
     <div class="header-right">
+      <a href="#comparisonSection" class="btn btn-active" style="text-decoration: none;" title="Jump to Vanilla YOLOv8n vs. ProYOLO comparison">
+        YOLOv8n vs. ProYOLO
+      </a>
+
       <div id="connectionStatus" class="status-pill">
         <span class="status-dot"></span>
         <span id="connectionLabel">WS CONNECTED</span>
@@ -624,9 +794,14 @@
         </button>
 
         <button id="btnUploadVideo" class="btn" title="Upload video file">
-          <span>📁</span> Upload
+          <span>📁</span> Upload Video
         </button>
         <input type="file" id="videoFileInput" accept=".mp4,.avi,.mov,.mkv" style="display: none;">
+
+        <button id="btnInspectImage" class="btn" title="Inspect a static image">
+          <span>🖼</span> Inspect Image
+        </button>
+        <input type="file" id="imageFileInput" accept=".jpg,.jpeg,.png,.webp,.bmp" style="display: none;">
 
         <button id="btnPlayPause" class="btn" title="Pause / resume playback">
           <span id="playPauseIcon">⏸</span> <span id="playPauseLabel">Pause</span>
@@ -673,6 +848,96 @@
     </section>
   </main>
 
+  <!-- Side-by-Side Comparison Section: Faulty Vanilla YOLOv8n vs. ProYOLO -->
+  <section id="comparisonSection" class="comparison-section" aria-label="Vanilla YOLOv8n vs ProYOLO Comparison">
+    <div class="comparison-bar">
+      <div class="comparison-heading">
+        <h2>Vanilla YOLOv8n vs. ProYOLO Comparison</h2>
+        <span class="comparison-sub">Identical frame tested on unpatched baseline vs. causal defense</span>
+      </div>
+
+      <div class="comparison-controls">
+        <button class="btn btn-active compare-preset-btn" data-preset="single_attacker">
+          Vanished Person
+        </button>
+        <button class="btn compare-preset-btn" data-preset="bystander_contrast">
+          Bystander Contrast
+        </button>
+        <button class="btn compare-preset-btn" data-preset="clean_baseline">
+          Clean Baseline
+        </button>
+        <button id="btnComparePlayVideo" class="btn" title="Play synchronized side-by-side comparison video">
+          <span>▶</span> Play Demo Video
+        </button>
+        <button id="btnCompareUploadImg" class="btn" title="Compare an uploaded image">
+          <span>🖼</span> Compare Image
+        </button>
+        <input type="file" id="compareImageInput" accept=".jpg,.jpeg,.png,.webp,.bmp" style="display: none;">
+        <button id="btnCompareUploadVid" class="btn" title="Compare an uploaded video">
+          <span>🎬</span> Compare Video
+        </button>
+        <input type="file" id="compareVideoInput" accept=".mp4,.avi,.mov,.mkv" style="display: none;">
+      </div>
+    </div>
+
+    <div class="compare-status-strip">
+      <span id="compareDescText">Loading comparison preview...</span>
+      <span id="compareFrameStatus">Preset Keyframe</span>
+    </div>
+
+    <div class="compare-grid">
+      <!-- Section 1: Faulty Vanilla YOLOv8n -->
+      <article class="compare-card compare-vanilla">
+        <div class="compare-card-header">
+          <span class="compare-card-title">Vanilla YOLOv8n <span style="color: var(--text-muted); font-weight: 400;">(Faulty Baseline)</span></span>
+          <span id="vanillaStatusBadge" class="compare-badge">Evaluating...</span>
+        </div>
+        <div class="compare-viewport">
+          <img id="compareVanillaImg" src="" alt="Vanilla YOLOv8n Baseline Detection Output">
+        </div>
+        <div class="compare-metrics">
+          <div class="metric-pill">
+            <span class="metric-lbl">Persons:</span>
+            <span id="vanillaPersonsCount" class="metric-val">0</span>
+          </div>
+          <div class="metric-pill">
+            <span class="metric-lbl">Patch Defense:</span>
+            <span id="vanillaPatchStatus" class="metric-val" style="color: var(--text-muted);">None (Blind)</span>
+          </div>
+          <div class="metric-pill">
+            <span class="metric-lbl">All Objects:</span>
+            <span id="vanillaTotalObjects" class="metric-val">0</span>
+          </div>
+        </div>
+      </article>
+
+      <!-- Section 2: Protected ProYOLO -->
+      <article class="compare-card compare-proyolo">
+        <div class="compare-card-header">
+          <span class="compare-card-title">ProYOLO Defense <span style="color: var(--text-muted); font-weight: 400;">(Two-Pass Causal Recovery)</span></span>
+          <span id="proyoloStatusBadge" class="compare-badge">Evaluating...</span>
+        </div>
+        <div class="compare-viewport">
+          <img id="compareProyoloImg" src="" alt="ProYOLO Defense Detection Output">
+        </div>
+        <div class="compare-metrics">
+          <div class="metric-pill">
+            <span class="metric-lbl">Persons:</span>
+            <span id="proyoloPersonsCount" class="metric-val">0</span>
+          </div>
+          <div class="metric-pill">
+            <span class="metric-lbl">Attacks Flagged:</span>
+            <span id="proyoloAttacksCount" class="metric-val alert-val">0</span>
+          </div>
+          <div class="metric-pill">
+            <span class="metric-lbl">Recovery ΔP:</span>
+            <span id="proyoloDeltaP" class="metric-val" style="color: var(--accent-cyan);">+0.00</span>
+          </div>
+        </div>
+      </article>
+    </div>
+  </section>
+
   <!-- Forensic Inspection Modal -->
   <div id="snapshotModal" class="modal-backdrop">
     <div class="modal-window">
@@ -696,6 +961,6 @@
     <span>Dual Feature Extraction • Two-Pass Causal Recovery</span>
   </footer>
 
-  <script src="/static/app.js"></script>
+  <script src="/static/app.js?v=3"></script>
 </body>
 </html>

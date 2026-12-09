@@ -11,6 +11,8 @@ const elements = {
   btnWebcam: document.getElementById('btnWebcam'),
   btnUploadVideo: document.getElementById('btnUploadVideo'),
   videoFileInput: document.getElementById('videoFileInput'),
+  btnInspectImage: document.getElementById('btnInspectImage'),
+  imageFileInput: document.getElementById('imageFileInput'),
   btnPlayPause: document.getElementById('btnPlayPause'),
   playPauseIcon: document.getElementById('playPauseIcon'),
   playPauseLabel: document.getElementById('playPauseLabel'),
@@ -411,6 +413,7 @@ if (elements.btnWebcam) {
         const data = await res.json();
         elements.btnWebcam.classList.add('btn-active');
         if (elements.btnUploadVideo) elements.btnUploadVideo.classList.remove('btn-active');
+        if (elements.btnInspectImage) elements.btnInspectImage.classList.remove('btn-active');
         if (elements.sourceLabelText) elements.sourceLabelText.innerText = data.source_label || 'Webcam (Live)';
         reloadVideoFeed();
       }
@@ -449,6 +452,7 @@ if (elements.btnUploadVideo && elements.videoFileInput) {
         if (elements.uploadStatusText) elements.uploadStatusText.innerText = `✓ Loaded: ${file.name}`;
         elements.btnUploadVideo.classList.add('btn-active');
         if (elements.btnWebcam) elements.btnWebcam.classList.remove('btn-active');
+        if (elements.btnInspectImage) elements.btnInspectImage.classList.remove('btn-active');
         if (elements.sourceLabelText) elements.sourceLabelText.innerText = `File: ${file.name}`;
         reloadVideoFeed();
         setTimeout(() => {
@@ -464,6 +468,77 @@ if (elements.btnUploadVideo && elements.videoFileInput) {
       if (elements.uploadStatusText) elements.uploadStatusText.style.display = 'none';
     } finally {
       elements.videoFileInput.value = '';
+    }
+  });
+}
+
+// Static Image Inspection
+if (elements.btnInspectImage && elements.imageFileInput) {
+  elements.btnInspectImage.addEventListener('click', () => {
+    elements.imageFileInput.click();
+  });
+
+  elements.imageFileInput.addEventListener('change', async (e) => {
+    const file = e.target.files[0];
+    if (!file) return;
+
+    if (elements.uploadStatusText) {
+      elements.uploadStatusText.style.display = 'inline-flex';
+      elements.uploadStatusText.innerText = `⏳ Inspecting ${file.name}...`;
+    }
+
+    const formData = new FormData();
+    formData.append('file', file);
+
+    try {
+      const res = await fetch('/api/v1/inspect-image', {
+        method: 'POST',
+        body: formData
+      });
+      if (res.ok) {
+        const data = await res.json();
+        if (data.annotated_image_b64 && elements.videoFeed) {
+          elements.videoFeed.src = data.annotated_image_b64;
+        }
+        elements.btnInspectImage.classList.add('btn-active');
+        if (elements.btnWebcam) elements.btnWebcam.classList.remove('btn-active');
+        if (elements.btnUploadVideo) elements.btnUploadVideo.classList.remove('btn-active');
+        if (elements.sourceLabelText) {
+          elements.sourceLabelText.innerText = `Image: ${file.name} (${data.attacks_detected || 0} threats)`;
+        }
+        if (elements.uploadStatusText) {
+          elements.uploadStatusText.innerText = `✓ Inspected: ${data.attacks_detected || 0} threat(s)`;
+          setTimeout(() => {
+            if (elements.uploadStatusText) elements.uploadStatusText.style.display = 'none';
+          }, 3500);
+        }
+        if (Array.isArray(data.detections)) {
+          for (const det of data.detections) {
+            if (det.confirmed_attack_alert) {
+              addAlertToFeed({
+                camera_id: 'IMAGE-INSPECT',
+                track_id: det.track_id || 1,
+                class_name: det.class_name || 'person',
+                confidence: det.confidence || 0.0,
+                attack_probability: det.attack_probability || 0.0,
+                bbox: det.bbox || [0, 0, 0, 0],
+                recovered_by_inpainting: det.recovered_by_inpainting,
+                delta_p_obj: det.delta_p_obj || 0.0,
+                thumbnail_b64: data.annotated_image_b64,
+              });
+            }
+          }
+        }
+      } else {
+        const err = await res.json();
+        alert(`Image inspection failed: ${err.detail || 'Server error'}`);
+        if (elements.uploadStatusText) elements.uploadStatusText.style.display = 'none';
+      }
+    } catch (err) {
+      console.error('Image inspect error:', err);
+      if (elements.uploadStatusText) elements.uploadStatusText.style.display = 'none';
+    } finally {
+      elements.imageFileInput.value = '';
     }
   });
 }
@@ -569,6 +644,236 @@ if (elements.thresholdSlider && elements.thresholdVal) {
 }
 
 // -------------------------------------------------------------------------
+// Side-by-Side Vanilla YOLOv8n vs. ProYOLO Comparison Lab
+// -------------------------------------------------------------------------
+const compareEls = {
+  presetBtns: () => document.querySelectorAll('.compare-preset-btn'),
+  btnPlayVideo: document.getElementById('btnComparePlayVideo'),
+  btnUploadImg: document.getElementById('btnCompareUploadImg'),
+  imageInput: document.getElementById('compareImageInput'),
+  btnUploadVid: document.getElementById('btnCompareUploadVid'),
+  videoInput: document.getElementById('compareVideoInput'),
+  descText: document.getElementById('compareDescText'),
+  frameStatus: document.getElementById('compareFrameStatus'),
+  vanillaImg: document.getElementById('compareVanillaImg'),
+  proyoloImg: document.getElementById('compareProyoloImg'),
+  vanillaBadge: document.getElementById('vanillaStatusBadge'),
+  proyoloBadge: document.getElementById('proyoloStatusBadge'),
+  vanillaPersons: document.getElementById('vanillaPersonsCount'),
+  vanillaPatchStatus: document.getElementById('vanillaPatchStatus'),
+  vanillaTotalObjects: document.getElementById('vanillaTotalObjects'),
+  proyoloPersons: document.getElementById('proyoloPersonsCount'),
+  proyoloAttacks: document.getElementById('proyoloAttacksCount'),
+  proyoloDeltaP: document.getElementById('proyoloDeltaP')
+};
+
+let compareEventSource = null;
+
+function stopCompareVideoStream() {
+  if (compareEventSource) {
+    compareEventSource.close();
+    compareEventSource = null;
+  }
+  if (compareEls.btnPlayVideo) {
+    compareEls.btnPlayVideo.classList.remove('btn-active');
+    compareEls.btnPlayVideo.innerHTML = '<span>▶</span> Play Demo Video';
+  }
+}
+
+function setActiveCompareButton(activePresetKey) {
+  compareEls.presetBtns().forEach((btn) => {
+    if (activePresetKey && btn.dataset.preset === activePresetKey) {
+      btn.classList.add('btn-active');
+    } else {
+      btn.classList.remove('btn-active');
+    }
+  });
+}
+
+function renderComparisonResult(data, frameLabelText) {
+  const vanillaImgSrc = data.vanilla_image_b64 || data.vanilla_b64;
+  const proyoloImgSrc = data.proyolo_image_b64 || data.proyolo_b64;
+  if (vanillaImgSrc && compareEls.vanillaImg) compareEls.vanillaImg.src = vanillaImgSrc;
+  if (proyoloImgSrc && compareEls.proyoloImg) compareEls.proyoloImg.src = proyoloImgSrc;
+
+  const v = data.vanilla || { persons_detected: 0, total_objects: 0 };
+  const p = data.proyolo || { persons_detected: 0, attacks_detected: 0, max_delta_p: 0 };
+
+  const missedPerson = (v.persons_detected < p.persons_detected) || (v.persons_detected === 0 && p.attacks_detected > 0);
+  const missedAttack = p.attacks_detected > 0;
+
+  if (compareEls.vanillaPersons) {
+    compareEls.vanillaPersons.innerText = v.persons_detected;
+    compareEls.vanillaPersons.className = missedPerson ? 'metric-val alert-val' : 'metric-val';
+  }
+  if (compareEls.vanillaPatchStatus) {
+    compareEls.vanillaPatchStatus.innerText = missedPerson ? 'Evaded (Missed)' : (missedAttack ? 'Patch Unflagged' : 'None (Blind)');
+    compareEls.vanillaPatchStatus.style.color = (missedPerson || missedAttack) ? '#fca5a5' : 'var(--text-muted)';
+  }
+  if (compareEls.vanillaTotalObjects) compareEls.vanillaTotalObjects.innerText = v.total_objects;
+
+  if (compareEls.vanillaBadge) {
+    if (missedPerson) {
+      compareEls.vanillaBadge.innerText = 'Person Missed (Evaded)';
+      compareEls.vanillaBadge.className = 'compare-badge missed';
+    } else if (missedAttack) {
+      compareEls.vanillaBadge.innerText = 'No Attack Alert';
+      compareEls.vanillaBadge.className = 'compare-badge missed';
+    } else {
+      compareEls.vanillaBadge.innerText = 'Standard Detection';
+      compareEls.vanillaBadge.className = 'compare-badge ok';
+    }
+  }
+
+  if (compareEls.proyoloPersons) compareEls.proyoloPersons.innerText = p.persons_detected;
+  if (compareEls.proyoloAttacks) {
+    compareEls.proyoloAttacks.innerText = p.attacks_detected;
+    compareEls.proyoloAttacks.className = p.attacks_detected > 0 ? 'metric-val alert-val' : 'metric-val';
+  }
+  if (compareEls.proyoloDeltaP) {
+    compareEls.proyoloDeltaP.innerText = `+${Number(p.max_delta_p || 0).toFixed(2)}`;
+  }
+
+  if (compareEls.proyoloBadge) {
+    if (p.attacks_detected > 0) {
+      compareEls.proyoloBadge.innerText = 'Attack Intercepted';
+      compareEls.proyoloBadge.className = 'compare-badge attack';
+    } else {
+      compareEls.proyoloBadge.innerText = 'All Clear';
+      compareEls.proyoloBadge.className = 'compare-badge ok';
+    }
+  }
+
+  if (frameLabelText && compareEls.frameStatus) {
+    compareEls.frameStatus.innerText = frameLabelText;
+  }
+}
+
+async function loadComparePreset(presetKey) {
+  stopCompareVideoStream();
+  setActiveCompareButton(presetKey);
+  if (compareEls.frameStatus) compareEls.frameStatus.innerText = 'Evaluating...';
+  try {
+    const res = await fetch(`/api/v1/compare-image?preset=${encodeURIComponent(presetKey)}`, { method: 'POST' });
+    if (!res.ok) return;
+    const data = await res.json();
+    if (compareEls.descText && data.description) compareEls.descText.innerText = data.description;
+    renderComparisonResult(data, data.label || presetKey);
+  } catch (err) {
+    console.warn('Comparison preset load error:', err);
+  }
+}
+
+function startCompareVideoStream(sourceLabelOverride) {
+  stopCompareVideoStream();
+  setActiveCompareButton(null);
+  if (compareEls.btnPlayVideo) {
+    compareEls.btnPlayVideo.classList.add('btn-active');
+    compareEls.btnPlayVideo.innerHTML = '<span>⏸</span> Stop Video';
+  }
+  if (compareEls.descText) {
+    compareEls.descText.innerText = `Live synchronized comparison on ${sourceLabelOverride || 'proyolo_attack_demo.mp4'} (Vanilla YOLOv8n vs. ProYOLO Defense).`;
+  }
+
+  compareEventSource = new EventSource('/api/v1/compare-video/events?loop=true');
+  compareEventSource.onmessage = (event) => {
+    try {
+      const msg = JSON.parse(event.data);
+      if (msg.event === 'frame') {
+        const frameText = `${msg.source_label} • Frame ${msg.frame_idx + 1} / ${msg.total_frames || '?'}`;
+        renderComparisonResult(msg, frameText);
+      } else if (msg.error) {
+        if (compareEls.descText) compareEls.descText.innerText = msg.error;
+        stopCompareVideoStream();
+      }
+    } catch (e) {
+      console.warn('Compare SSE parse error:', e);
+    }
+  };
+  compareEventSource.onerror = () => {
+    stopCompareVideoStream();
+  };
+}
+
+compareEls.presetBtns().forEach((btn) => {
+  btn.addEventListener('click', () => {
+    loadComparePreset(btn.dataset.preset);
+  });
+});
+
+if (compareEls.btnPlayVideo) {
+  compareEls.btnPlayVideo.addEventListener('click', async () => {
+    if (compareEventSource) {
+      stopCompareVideoStream();
+      return;
+    }
+    try {
+      const res = await fetch('/api/v1/compare-video/source?mode=demo', { method: 'POST' });
+      if (res.ok) {
+        const info = await res.json();
+        startCompareVideoStream(info.source_label);
+      }
+    } catch (e) {
+      console.warn('Demo compare start error:', e);
+    }
+  });
+}
+
+if (compareEls.btnUploadImg && compareEls.imageInput) {
+  compareEls.btnUploadImg.addEventListener('click', () => compareEls.imageInput.click());
+  compareEls.imageInput.addEventListener('change', async (e) => {
+    const file = e.target.files[0];
+    if (!file) return;
+    stopCompareVideoStream();
+    setActiveCompareButton(null);
+    if (compareEls.frameStatus) compareEls.frameStatus.innerText = `Comparing ${file.name}...`;
+    const formData = new FormData();
+    formData.append('file', file);
+    try {
+      const res = await fetch('/api/v1/compare-image', { method: 'POST', body: formData });
+      if (res.ok) {
+        const data = await res.json();
+        if (compareEls.descText) compareEls.descText.innerText = data.description || `Uploaded image: ${file.name}`;
+        renderComparisonResult(data, file.name);
+      } else {
+        const err = await res.json();
+        alert(`Image comparison failed: ${err.detail || 'Server error'}`);
+      }
+    } catch (err) {
+      console.warn('Compare image upload error:', err);
+    } finally {
+      compareEls.imageInput.value = '';
+    }
+  });
+}
+
+if (compareEls.btnUploadVid && compareEls.videoInput) {
+  compareEls.btnUploadVid.addEventListener('click', () => compareEls.videoInput.click());
+  compareEls.videoInput.addEventListener('change', async (e) => {
+    const file = e.target.files[0];
+    if (!file) return;
+    stopCompareVideoStream();
+    if (compareEls.frameStatus) compareEls.frameStatus.innerText = `Uploading ${file.name}...`;
+    const formData = new FormData();
+    formData.append('file', file);
+    try {
+      const res = await fetch('/api/v1/compare-video/source', { method: 'POST', body: formData });
+      if (res.ok) {
+        const info = await res.json();
+        startCompareVideoStream(info.source_label);
+      } else {
+        const err = await res.json();
+        alert(`Video comparison upload failed: ${err.detail || 'Server error'}`);
+      }
+    } catch (err) {
+      console.warn('Compare video upload error:', err);
+    } finally {
+      compareEls.videoInput.value = '';
+    }
+  });
+}
+
+// -------------------------------------------------------------------------
 // Initial Bootstrap
 // -------------------------------------------------------------------------
 async function loadInitialData() {
@@ -602,4 +907,5 @@ async function loadInitialData() {
 window.addEventListener('DOMContentLoaded', () => {
   connectWebSocket();
   loadInitialData();
+  loadComparePreset('single_attacker');
 });

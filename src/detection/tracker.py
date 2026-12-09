@@ -203,11 +203,18 @@ class Track:
         self.age = 1
 
         self.delta_p_obj: float = float(getattr(detection, "delta_p_obj", 0.0))
+        self.patch_conf: float = float(getattr(detection, "patch_conf", 0.0))
+        raw_conf = getattr(detection, "raw_confidence", None)
+        self.raw_confidence: float = float(raw_conf) if raw_conf is not None else float(detection.confidence)
         self.recovered_by_inpainting: bool = bool(getattr(detection, "recovered_by_inpainting", False))
         self.is_attack: bool = bool(getattr(detection, "is_attack", False))
 
-        # Rolling deque (maxlen=5) for attack predictions & alert confirmation (K=4/N=5)
+        # Rolling deques for smoothed recovery & temporal persistence (K=4/N=5)
         self.attack_history: Deque[bool] = deque(maxlen=5)
+        self.delta_p_history: Deque[float] = deque(maxlen=3)
+        self.delta_p_history.append(self.delta_p_obj)
+        self.raw_conf_history: Deque[float] = deque(maxlen=max_history)
+        self.raw_conf_history.append(self.raw_confidence)
         self._confirmed_attack_alert: Optional[bool] = None
 
         # Track history deque: last N frames
@@ -248,15 +255,30 @@ class Track:
         self.class_id = int(getattr(detection, "class_id", self.class_id))
         self.class_name = str(getattr(detection, "class_name", self.class_name))
         self.delta_p_obj = float(getattr(detection, "delta_p_obj", 0.0))
+        self.delta_p_history.append(self.delta_p_obj)
+        self.patch_conf = float(getattr(detection, "patch_conf", 0.0))
+        raw_conf = getattr(detection, "raw_confidence", None)
+        self.raw_confidence = float(raw_conf) if raw_conf is not None else float(detection.confidence)
+        self.raw_conf_history.append(self.raw_confidence)
         self.recovered_by_inpainting = bool(getattr(detection, "recovered_by_inpainting", False))
-        if hasattr(detection, "patch_roi") and detection.patch_roi is not None:
-            self.patch_roi = detection.patch_roi
+        self.patch_roi = getattr(detection, "patch_roi", None)
         if hasattr(detection, "is_attack"):
             self.is_attack = bool(detection.is_attack)
         self.kf.update(detection.bbox)
         # Use Kalman filter state estimate to produce smoothed bounding box resistant to patch suppression
         smoothed_box = self.kf.get_bbox()
         self._record_history(smoothed_box, detection.confidence, frame_idx)
+
+    @property
+    def smoothed_delta_p_obj(self) -> float:
+        """Return smoothed delta_p_obj over recent frames to bridge 1-frame inpainting flickers."""
+        if not self.delta_p_history:
+            return self.delta_p_obj
+        # If >= 2 frames in recent 3 had notable recovery, smooth over brief 1-frame dip
+        vals = list(self.delta_p_history)
+        if sum(1 for v in vals if v >= 0.15) >= 2:
+            return max(vals)
+        return self.delta_p_obj
 
     def record_attack_prediction(
         self,

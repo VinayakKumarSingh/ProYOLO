@@ -531,10 +531,17 @@ class AttackClassifier:
             has_valid_torso_patch = False
 
         case_a = bool(resolved_delta_p_obj >= 0.15)
-        case_b = bool(resolved_patch_conf >= 0.45 and (resolved_delta_p_obj >= 0.05 or p_attack >= 0.65))
         clean_clothing_threshold_exceeded = bool(
             resolved_norm_ratio > CLEAN_CLOTHING_MAX_GRID_NORM_RATIO
             or resolved_jpeg_delta > CLEAN_CLOTHING_JPEG_DELTA
+        )
+        case_b = bool(
+            resolved_patch_conf >= 0.45
+            and (
+                resolved_delta_p_obj >= 0.05
+                or p_attack >= 0.65
+                or (resolved_patch_conf >= 0.60 and clean_clothing_threshold_exceeded)
+            )
         )
         case_c = bool(p_attack >= 0.82 and clean_clothing_threshold_exceeded)
 
@@ -587,15 +594,22 @@ class AttackClassifier:
         is_attack = causal_gate_passed
 
         case_triggered: Optional[str] = None
+        reported_prob = p_attack
+        reported_clean = p_clean
         if local_torso_gate:
             if case_a:
                 case_triggered = "Case A (Causal Objectness Recovery)"
+                reported_prob = max(p_attack, min(0.99, 0.70 + 0.8 * resolved_delta_p_obj))
             elif case_b:
                 case_triggered = "Case B (Fine-Tuned Ad-YOLO Match)"
+                reported_prob = max(p_attack, min(0.99, resolved_patch_conf))
             elif case_c:
                 case_triggered = "Case C (High-Confidence Zero-Shot Anomaly)"
+            reported_clean = 1.0 - reported_prob
         elif global_dpatch_gate:
             case_triggered = "Global DPATCH Gate"
+            reported_prob = max(p_attack, min(0.99, 0.75 + 0.5 * resolved_delta_p_obj))
+            reported_clean = 1.0 - reported_prob
         elif temporal_suppression_gate:
             if case_d:
                 case_triggered = "Case D (Temporal Suppression)"
@@ -604,8 +618,8 @@ class AttackClassifier:
 
         return AttackPrediction(
             is_attack=is_attack,
-            attack_probability=round(p_attack, 4),
-            confidence_clean=round(p_clean, 4),
+            attack_probability=round(reported_prob, 4),
+            confidence_clean=round(reported_clean, 4),
             feature_importances=self.global_importances,
             top_contributing_features=top_contributors,
             inference_latency_ms=round(t_elapsed_ms, 4),

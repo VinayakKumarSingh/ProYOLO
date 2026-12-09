@@ -617,7 +617,9 @@ class DualFeatureExtractor:
     def compute_temporal_features(track: Track) -> Dict[str, float]:
         """Compute sliding-window temporal stability metrics from track history."""
         history = list(track.history)
-        conf_current = track.latest_confidence
+        raw_hist = list(getattr(track, "raw_conf_history", []))
+        use_raw = len(raw_hist) == len(history) and len(raw_hist) > 0
+        conf_current = float(raw_hist[-1]) if use_raw else track.latest_confidence
 
         if len(history) < 2:
             return {
@@ -631,8 +633,8 @@ class DualFeatureExtractor:
                 "flicker_rate": 0.0,
             }
 
-        # 1. Confidence metrics
-        confs = [r.confidence for r in history]
+        # 1. Confidence metrics (prefer Pass 1 raw confidence so Pass 2 recovery doesn't mask suppression)
+        confs = raw_hist if use_raw else [r.confidence for r in history]
         prior_mean_conf = float(np.mean(confs[:-1]))
         conf_drop = float(max(0.0, prior_mean_conf - conf_current))
         conf_std = float(np.std(confs))
@@ -794,20 +796,49 @@ class DualFeatureExtractor:
         visual_feats = self.compute_visual_features(roi)
 
         active_clipper = clipper or self.clipper
+        track_patch = getattr(track, "patch_roi", None)
+
+        def _overlaps_person(patch_box: Sequence[float], person_box: Sequence[float]) -> bool:
+            if len(patch_box) < 4 or len(person_box) < 4:
+                return False
+            px1, py1, px2, py2 = [float(v) for v in person_box[:4]]
+            rx1, ry1, rx2, ry2 = [float(v) for v in patch_box[:4]]
+            rcx, rcy = (rx1 + rx2) / 2.0, (ry1 + ry2) / 2.0
+            pw, ph = max(1.0, px2 - px1), max(1.0, py2 - py1)
+            return bool(
+                (px1 + 0.05 * pw) <= rcx <= (px2 - 0.05 * pw)
+                and (py1 + 0.05 * ph) <= rcy <= (py2 - 0.05 * ph)
+                and 0.01 <= ((max(0.0, rx2 - rx1) * max(0.0, ry2 - ry1)) / (pw * ph)) <= 0.60
+            )
 
         candidate_patch_rois: List[List[float]] = []
-        if active_clipper is not None and active_clipper.max_grid_norm_ratio > 0:
-            max_grid_norm_ratio = active_clipper.max_grid_norm_ratio
-            candidate_patch_rois = list(active_clipper.patch_rois)
-            roi_for_jpeg = candidate_patch_rois[0] if candidate_patch_rois else bbox
-            jpeg_recompression_delta = self.compute_jpeg_recompression_delta(
-                frame, candidate_roi=roi_for_jpeg
-            )
+        if track_patch is not None and len(track_patch) >= 4:
+            candidate_patch_rois.append([float(v) for v in track_patch[:4]])
+        if active_clipper is not None and getattr(active_clipper, "patch_rois", None):
+            for r in active_clipper.patch_rois:
+                if _overlaps_person(r, bbox):
+                    candidate_patch_rois.append([float(v) for v in r[:4]])
+
+        # Upper-body bounding coords fallback for localized JPEG delta when no explicit patch_roi matched
+        bx1, by1, bx2, by2 = [float(v) for v in bbox[:4]]
+        bw, bh = max(1.0, bx2 - bx1), max(1.0, by2 - by1)
+        torso_coords = [
+            bx1 + self.torso_horizontal_inset * bw,
+            by1 + self.torso_top_ratio * bh,
+            bx2 - self.torso_horizontal_inset * bw,
+            by1 + self.torso_bottom_ratio * bh,
+        ]
+        roi_for_jpeg = candidate_patch_rois[0] if candidate_patch_rois else torso_coords
+
+        local_grid_norm = self.compute_grid_norm_ratio(roi)
+        if active_clipper is not None and active_clipper.max_grid_norm_ratio > 0 and candidate_patch_rois:
+            max_grid_norm_ratio = max(local_grid_norm, float(active_clipper.max_grid_norm_ratio))
         else:
-            max_grid_norm_ratio = self.compute_grid_norm_ratio(roi)
-            jpeg_recompression_delta = self.compute_jpeg_recompression_delta(
-                frame, candidate_roi=bbox
-            )
+            max_grid_norm_ratio = local_grid_norm
+
+        jpeg_recompression_delta = self.compute_jpeg_recompression_delta(
+            frame, candidate_roi=roi_for_jpeg
+        )
 
         dpatch_feats: Dict[str, float] = {
             "max_grid_norm_ratio": float(max_grid_norm_ratio),

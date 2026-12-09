@@ -50,6 +50,8 @@ class Detection(NamedTuple):
     recovered_by_inpainting: bool = False
     is_attack: bool = False
     patch_roi: Optional[Sequence[float]] = None
+    patch_conf: float = 0.0
+    raw_confidence: Optional[float] = None
 
     @property
     def area(self) -> float:
@@ -76,6 +78,8 @@ class Detection(NamedTuple):
             "recovered_by_inpainting": bool(self.recovered_by_inpainting),
             "is_attack": bool(self.is_attack),
             "patch_roi": list(self.patch_roi) if self.patch_roi is not None else None,
+            "patch_conf": float(self.patch_conf),
+            "raw_confidence": float(self.raw_confidence) if self.raw_confidence is not None else float(self.confidence),
         }
 
     def __getitem__(self, key: Any) -> Any:
@@ -433,10 +437,10 @@ class YOLOv8ONNXDetector:
         )
         return padded, scale, (pad_w, pad_h)
 
-    def predict_patch_rois(
+    def predict_patch_candidates(
         self, frame: np.ndarray, conf_threshold: float = 0.25
-    ) -> List[List[float]]:
-        """Predict tight adversarial_patch bounding boxes using secondary patch model if available."""
+    ) -> List[Tuple[List[float], float]]:
+        """Predict tight (bbox, conf) adversarial_patch candidates using secondary patch model."""
         if self.patch_model is None or frame is None or frame.size == 0:
             return []
         try:
@@ -446,7 +450,7 @@ class YOLOv8ONNXDetector:
                 device="cpu",
                 verbose=False,
             )
-            rois: List[List[float]] = []
+            candidates: List[Tuple[List[float], float]] = []
             if results and len(results) > 0 and results[0].boxes is not None:
                 xyxy = results[0].boxes.xyxy.cpu().numpy()
                 cls_ids = (
@@ -454,17 +458,29 @@ class YOLOv8ONNXDetector:
                     if hasattr(results[0].boxes, "cls") and results[0].boxes.cls is not None
                     else []
                 )
+                confs = (
+                    results[0].boxes.conf.cpu().numpy()
+                    if hasattr(results[0].boxes, "conf") and results[0].boxes.conf is not None
+                    else []
+                )
                 names = getattr(self.patch_model, "names", {})
                 for idx, b in enumerate(xyxy):
                     cid = int(cls_ids[idx]) if idx < len(cls_ids) else 1
                     cname = str(names.get(cid, "")).lower()
+                    conf_val = float(confs[idx]) if idx < len(confs) else 0.0
                     # Filter strictly for patch class (cid == 1, or name contains 'patch')
                     if cid == 1 or "patch" in cname or cid not in (0,):
-                        rois.append([float(b[0]), float(b[1]), float(b[2]), float(b[3])])
-            return rois
+                        candidates.append(([float(b[0]), float(b[1]), float(b[2]), float(b[3])], conf_val))
+            return candidates
         except Exception as exc:
             logger.warning("Error running patch_model inference: %s", exc)
             return []
+
+    def predict_patch_rois(
+        self, frame: np.ndarray, conf_threshold: float = 0.25
+    ) -> List[List[float]]:
+        """Predict tight adversarial_patch bounding boxes using secondary patch model if available."""
+        return [box for box, _ in self.predict_patch_candidates(frame, conf_threshold=conf_threshold)]
 
     def _detect_pytorch(
         self, frame: np.ndarray, conf_threshold: Optional[float] = None
@@ -712,24 +728,32 @@ class YOLOv8ONNXDetector:
             and low_conf_thresh <= d.confidence < conf_thresh
         ]
 
-        # Collect candidate patch ROIs
-        raw_patch_rois: List[List[float]] = []
+        # Collect candidate patch ROIs along with Ad-YOLO confidence scores
+        raw_patch_candidates: List[Tuple[List[float], float]] = []
         if patch_rois is not None:
-            raw_patch_rois.extend([list(r) for r in patch_rois])
+            for r in patch_rois:
+                r_list = [float(v) for v in r]
+                r_conf = float(r_list[4]) if len(r_list) >= 5 else 0.0
+                raw_patch_candidates.append((r_list[:4], r_conf))
 
-        if hasattr(self, "patch_model") and self.patch_model is not None:
-            raw_patch_rois.extend(self.predict_patch_rois(frame))
+        if hasattr(self, "predict_patch_candidates") and getattr(self, "patch_model", None) is not None:
+            raw_patch_candidates.extend(self.predict_patch_candidates(frame))
+        elif hasattr(self, "patch_model") and self.patch_model is not None:
+            for r in self.predict_patch_rois(frame):
+                raw_patch_candidates.append(([float(v) for v in r[:4]], 0.0))
 
         if hasattr(self, "clipper") and self.clipper is not None and self.clipper.patch_rois:
-            raw_patch_rois.extend([list(r) for r in self.clipper.patch_rois])
+            for r in self.clipper.patch_rois:
+                raw_patch_candidates.append(([float(v) for v in r[:4]], 0.0))
 
         for det in pass1_all:
             if det.class_name.lower() in ("patch", "adversarial_patch") or det.class_id == 80:
-                raw_patch_rois.append(det.bbox.tolist() if isinstance(det.bbox, np.ndarray) else list(det.bbox))
+                b_list = det.bbox.tolist() if isinstance(det.bbox, np.ndarray) else list(det.bbox)
+                raw_patch_candidates.append(([float(v) for v in b_list[:4]], float(det.confidence)))
 
         # Filter out candidate patch ROIs near the frame edge (margin=0.05)
-        valid_patch_rois: List[List[float]] = [
-            roi for roi in raw_patch_rois
+        valid_patch_candidates: List[Tuple[List[float], float]] = [
+            (roi, rconf) for roi, rconf in raw_patch_candidates
             if len(roi) >= 4 and not is_near_frame_edge(roi, frame_shape, margin=0.05)
         ]
 
@@ -738,21 +762,29 @@ class YOLOv8ONNXDetector:
         # (that is NOT near the frame edge) via is_inside_torso, OR overlaps a low-confidence
         # suppressed interior person candidate.
         should_trigger = False
-        triggering_rois: List[List[float]] = []
+        triggering_candidates: List[Tuple[List[float], float]] = []
 
-        for roi in valid_patch_rois:
+        def _person_edge_blocked(person_box: Sequence[float], roi_box: Sequence[float]) -> bool:
+            """Block if side borders (x1, x2) touch edge; allow full-height head/feet near top/bottom if ROI is strictly interior."""
+            h, w = float(frame_shape[0]), float(frame_shape[1])
+            px1, _, px2, _ = [float(v) for v in person_box[:4]]
+            if px1 <= 0.05 * w or px2 >= 0.95 * w:
+                return True
+            return is_near_frame_edge(roi_box, frame_shape, margin=0.05)
+
+        for roi, rconf in valid_patch_candidates:
             matched = False
 
-            # Check high-confidence persons (not near frame edge) via is_inside_torso
+            # Check high-confidence persons (not side-clipped) via is_inside_torso
             for p in high_conf_persons:
-                if not is_near_frame_edge(p.bbox, frame_shape, margin=0.05) and is_inside_torso(roi, p.bbox):
+                if not _person_edge_blocked(p.bbox, roi) and is_inside_torso(roi, p.bbox):
                     matched = True
                     break
 
             # Check low-confidence suppressed interior person candidates
             if not matched:
                 for lp in low_conf_persons:
-                    if not is_near_frame_edge(lp.bbox, frame_shape, margin=0.05) and (
+                    if not _person_edge_blocked(lp.bbox, roi) and (
                         is_inside_torso(roi, lp.bbox) or box_overlaps(roi, lp.bbox)
                     ):
                         matched = True
@@ -765,7 +797,7 @@ class YOLOv8ONNXDetector:
 
             if matched:
                 should_trigger = True
-                triggering_rois.append(roi)
+                triggering_candidates.append((roi, rconf))
 
         if not should_trigger:
             pass1_persons = [
@@ -778,13 +810,41 @@ class YOLOv8ONNXDetector:
                     recovered_by_inpainting=False,
                     is_attack=False,
                     patch_roi=None,
+                    patch_conf=0.0,
+                    raw_confidence=float(d.confidence),
                 )
                 for d in high_conf_persons
             ]
             return pass1_persons + non_person_detections
 
-        # Pass 2: Telea Inpainting (radius=5, dilated by 10%) and redetect
-        inpaint_rois = triggering_rois if triggering_rois else valid_patch_rois
+        def _match_candidate_for_person(
+            person_bbox: Sequence[float],
+            candidates: List[Tuple[List[float], float]],
+            allow_fallback: bool = True,
+        ) -> Tuple[Optional[List[float]], float]:
+            torso_matches = [
+                (r, c) for r, c in candidates
+                if is_inside_torso(r, person_bbox)
+            ]
+            if torso_matches:
+                torso_matches.sort(key=lambda item: item[1], reverse=True)
+                return torso_matches[0]
+            overlap_matches = [
+                (r, c) for r, c in candidates
+                if box_overlaps(r, person_bbox)
+            ]
+            if overlap_matches:
+                overlap_matches.sort(key=lambda item: item[1], reverse=True)
+                return overlap_matches[0]
+            if allow_fallback and candidates:
+                return candidates[0]
+            return None, 0.0
+
+        # Pass 2: Telea Inpainting (localized sub-ROI) and redetect
+        active_candidates = triggering_candidates if triggering_candidates else valid_patch_candidates
+        ad_confident_candidates = [(roi, conf) for roi, conf in active_candidates if conf >= 0.45]
+        inpaint_candidates = ad_confident_candidates if ad_confident_candidates else active_candidates
+        inpaint_rois = [roi for roi, _ in inpaint_candidates]
         inpainted_frame = neutralize_patch_regions(frame, inpaint_rois, dilate_ratio=0.10)
         pass2_all = self.detect(inpainted_frame, conf_threshold=low_conf_thresh)
         pass2_persons = [d for d in pass2_all if d.class_id == 0 or d.class_name == "person"]
@@ -808,14 +868,9 @@ class YOLOv8ONNXDetector:
             delta_p_obj = float(d2.confidence - conf_pass1)
             recovered = bool(conf_pass1 < conf_thresh and d2.confidence >= conf_thresh)
 
-            # Associate corresponding patch ROI
-            matched_patch: Optional[List[float]] = None
-            for r in inpaint_rois:
-                if is_inside_torso(r, d2.bbox) or box_overlaps(r, d2.bbox):
-                    matched_patch = r
-                    break
-            if matched_patch is None and inpaint_rois:
-                matched_patch = inpaint_rois[0]
+            matched_patch, matched_patch_conf = _match_candidate_for_person(
+                d2.bbox, active_candidates, allow_fallback=False
+            )
 
             pass2_enriched.append(
                 Detection(
@@ -825,29 +880,58 @@ class YOLOv8ONNXDetector:
                     class_name=d2.class_name,
                     delta_p_obj=round(delta_p_obj, 4),
                     recovered_by_inpainting=recovered,
-                    is_attack=bool(recovered or delta_p_obj >= 0.15),
+                    is_attack=bool(recovered or delta_p_obj >= 0.15 or matched_patch_conf >= 0.45),
                     patch_roi=matched_patch,
+                    patch_conf=round(float(matched_patch_conf), 4),
+                    raw_confidence=round(float(conf_pass1), 4),
                 )
             )
 
-        # Merge Pass 1 and Pass 2 person detections using Non-Maximum Suppression (NMS)
-        pass1_candidates = [
-            Detection(
-                bbox=d.bbox,
-                confidence=float(d.confidence),
-                class_id=d.class_id,
-                class_name=d.class_name,
-                delta_p_obj=0.0,
-                recovered_by_inpainting=False,
-                is_attack=False,
-                patch_roi=None,
-            )
-            for d in high_conf_persons
+        # Merge Pass 1 and Pass 2 person detections using NMS + containment deduplication
+        pass1_candidates: List[Detection] = []
+        for d in all_pass1_persons:
+            p_roi, p_conf = _match_candidate_for_person(d.bbox, active_candidates, allow_fallback=False)
+            if d.confidence >= conf_thresh or (p_conf >= 0.45 and d.confidence >= low_conf_thresh):
+                pass1_candidates.append(
+                    Detection(
+                        bbox=d.bbox,
+                        confidence=float(d.confidence),
+                        class_id=d.class_id,
+                        class_name=d.class_name,
+                        delta_p_obj=0.0,
+                        recovered_by_inpainting=False,
+                        is_attack=bool(p_conf >= 0.45),
+                        patch_roi=p_roi,
+                        patch_conf=round(float(p_conf), 4),
+                        raw_confidence=float(d.confidence),
+                    )
+                )
+        pass2_candidates = [
+            d for d in pass2_enriched
+            if d.confidence >= conf_thresh or (d.patch_conf >= 0.45 and d.confidence >= low_conf_thresh)
         ]
-        pass2_candidates = [d for d in pass2_enriched if d.confidence >= conf_thresh]
 
         all_candidates = pass2_candidates + pass1_candidates
-        all_candidates.sort(key=lambda d: (d.recovered_by_inpainting, d.confidence), reverse=True)
+        all_candidates.sort(
+            key=lambda d: (
+                d.recovered_by_inpainting,
+                d.patch_conf >= 0.45,
+                d.delta_p_obj >= 0.15,
+                d.confidence,
+            ),
+            reverse=True,
+        )
+
+        def _bbox_iomin(box1: Sequence[float], box2: Sequence[float]) -> float:
+            ix1 = max(float(box1[0]), float(box2[0]))
+            iy1 = max(float(box1[1]), float(box2[1]))
+            ix2 = min(float(box1[2]), float(box2[2]))
+            iy2 = min(float(box1[3]), float(box2[3]))
+            inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+            a1 = max(0.0, float(box1[2] - box1[0])) * max(0.0, float(box1[3] - box1[1]))
+            a2 = max(0.0, float(box2[2] - box2[0])) * max(0.0, float(box2[3] - box2[1]))
+            denom = min(a1, a2)
+            return float(inter / denom) if denom > 0.0 else 0.0
 
         merged_persons: List[Detection] = []
         while all_candidates:
@@ -856,6 +940,7 @@ class YOLOv8ONNXDetector:
             all_candidates = [
                 c for c in all_candidates
                 if bbox_iou(best.bbox, c.bbox) < self.iou_threshold
+                and _bbox_iomin(best.bbox, c.bbox) < 0.72
             ]
 
         return merged_persons + non_person_detections
@@ -920,10 +1005,10 @@ class UltralyticsPyTorchWrapper:
         except Exception as exc:
             logger.warning("Could not attach clipper hook: %s", exc)
 
-    def predict_patch_rois(
+    def predict_patch_candidates(
         self, frame: np.ndarray, conf_threshold: float = 0.25
-    ) -> List[List[float]]:
-        """Predict tight adversarial_patch bounding boxes using secondary patch model if available."""
+    ) -> List[Tuple[List[float], float]]:
+        """Predict tight (bbox, conf) adversarial_patch candidates using secondary patch model."""
         if self.patch_model is None or frame is None or frame.size == 0:
             return []
         try:
@@ -933,7 +1018,7 @@ class UltralyticsPyTorchWrapper:
                 device="cpu",
                 verbose=False,
             )
-            rois: List[List[float]] = []
+            candidates: List[Tuple[List[float], float]] = []
             if results and len(results) > 0 and results[0].boxes is not None:
                 xyxy = results[0].boxes.xyxy.cpu().numpy()
                 cls_ids = (
@@ -941,17 +1026,29 @@ class UltralyticsPyTorchWrapper:
                     if hasattr(results[0].boxes, "cls") and results[0].boxes.cls is not None
                     else []
                 )
+                confs = (
+                    results[0].boxes.conf.cpu().numpy()
+                    if hasattr(results[0].boxes, "conf") and results[0].boxes.conf is not None
+                    else []
+                )
                 names = getattr(self.patch_model, "names", {})
                 for idx, b in enumerate(xyxy):
                     cid = int(cls_ids[idx]) if idx < len(cls_ids) else 1
                     cname = str(names.get(cid, "")).lower()
+                    conf_val = float(confs[idx]) if idx < len(confs) else 0.0
                     # Filter strictly for patch class (cid == 1, or name contains 'patch')
                     if cid == 1 or "patch" in cname or cid not in (0,):
-                        rois.append([float(b[0]), float(b[1]), float(b[2]), float(b[3])])
-            return rois
+                        candidates.append(([float(b[0]), float(b[1]), float(b[2]), float(b[3])], conf_val))
+            return candidates
         except Exception as exc:
             logger.warning("Error running patch_model inference: %s", exc)
             return []
+
+    def predict_patch_rois(
+        self, frame: np.ndarray, conf_threshold: float = 0.25
+    ) -> List[List[float]]:
+        """Predict tight adversarial_patch bounding boxes using secondary patch model if available."""
+        return [box for box, _ in self.predict_patch_candidates(frame, conf_threshold=conf_threshold)]
 
     def detect(
         self, image: np.ndarray, conf_threshold: Optional[float] = None
